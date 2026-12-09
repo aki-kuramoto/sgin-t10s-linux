@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# The SGIN T10S accelerometer (Silan SC7A20). systemd's 60-sensor.hwdb has an entry for the PineTab2 that matches
+# every SC7A20 described in a device tree, and its matrix overrides the one in our device tree for
+# iio-sensor-proxy. This puts back the T10S matrix (the same as the mount-matrix in the device tree): the axes of
+# the panel, which is portrait and mounted with its right side up.
+sensor:modalias:of:NaccelerometerT_null_Csilan,sc7a20:*
+ ACCEL_MOUNT_MATRIX=-1, 0, 0; 0, 1, 0; 0, 0, 1

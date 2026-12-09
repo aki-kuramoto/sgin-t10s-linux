@@ -1,0 +1,283 @@
+Subject: [PATCH] Input: sun4i-lradc-keys: judge a press by its lowest voltage
+
+The driver takes the key from one sample, right after the press starts. On
+this tablet the volume up button (about 0.64 V) often falls slowly, through
+the volume down voltage (about 1.07 V), and a light press may stay at
+0.9-1.0 V, or slide down to about 1.07 V and back without going further; so
+volume up is often reported as volume down.
+
+With the new device tree property "allwinner,lowest-voltage-while-held", the
+driver reads every sample while the button is held:
+
+- A button can read higher than its own voltage but not lower, so the key is
+  the one with the highest voltage not above the lowest reading (with a
+  margin of two steps).
+- The key with the lowest voltage is reported as soon as it is reached.
+- Any other key is reported only if the voltage stayed at it for 5 samples
+  (20 ms) in a row, at the release or after 200 ms; a press that only slid
+  through it is dropped. A real volume down press stays at its voltage.
+- The contact may bounce when the button is let go, so a release is
+  reported only after 40 ms without a new press.
+
+Without the property the driver works as before.
+
+Base: Linux v7.3.8
+---
+--- a/drivers/input/keyboard/sun4i-lradc-keys.c
++++ b/drivers/input/keyboard/sun4i-lradc-keys.c
+@@ -28,6 +28,8 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/timer.h>
+ 
+ #define LRADC_CTRL		0x00
+ #define LRADC_INTC		0x04
+@@ -59,6 +61,18 @@
+ #define	CHAN0_KEYDOWN_IRQ	BIT(1)
+ #define CHAN0_DATA_IRQ		BIT(0)
+ 
++/*
++ * With "allwinner,lowest-voltage-while-held", in samples of 4 ms: a press is
++ * judged at the latest after LRADC_DECIDE_SAMPLES; a key other than the one with
++ * the lowest voltage is taken only if the voltage stayed at it for
++ * LRADC_SETTLE_SAMPLES in a row, else the press is dropped. A release is
++ * reported only after LRADC_RELEASE_MS without a new press, since the contact
++ * may bounce when the button is let go.
++ */
++#define LRADC_DECIDE_SAMPLES	50
++#define LRADC_SETTLE_SAMPLES	5
++#define LRADC_RELEASE_MS	40
++
+ /* struct lradc_variant - Describe sun4i-a10-lradc-keys hardware variant
+  * @divisor_numerator:		The numerator of lradc Vref internally divisor
+  * @divisor_denominator:	The denominator of lradc Vref internally divisor
+@@ -103,14 +117,197 @@
+ 	u32 chan0_map_count;
+ 	u32 chan0_keycode;
+ 	u32 vref;
++	bool lowest_while_held;
++	spinlock_t lock;
++	struct timer_list release_timer;
++	bool chan0_pending;
++	bool chan0_releasing;
++	u32 chan0_lowest;
++	u32 chan0_samples;
++	u32 chan0_run;
++	u32 chan0_best_run;
+ };
++
++static u32 sun4i_lradc_read_voltage(struct sun4i_lradc_data *lradc)
++{
++	u32 val = readl(lradc->base + LRADC_DATA0) & 0x3f;
++
++	return val * lradc->vref / 63;
++}
++
++/*
++ * For "allwinner,lowest-voltage-while-held". A button can read higher than its
++ * own voltage, but not lower: the voltage falls slowly when the press starts,
++ * and a light press adds contact resistance. So a press is judged by the
++ * lowest voltage it reaches, and it is the key with the highest voltage that
++ * is not above that (with a margin of two steps for noise). *lowest_key tells
++ * whether it is the key with the lowest voltage, which a longer press cannot
++ * change any more.
++ */
++static u32 sun4i_lradc_key_for_lowest(struct sun4i_lradc_data *lradc,
++				      u32 voltage, bool *lowest_key)
++{
++	/* Returns the index in chan0_map. */
++	u32 i, v, margin = lradc->vref * 2 / 63;
++	u32 low = 0, best = 0;
++	bool found = false;
++
++	for (i = 0; i < lradc->chan0_map_count; i++) {
++		v = lradc->chan0_map[i].voltage;
++		if (v < lradc->chan0_map[low].voltage)
++			low = i;
++		if (v <= voltage + margin &&
++		    (!found || v > lradc->chan0_map[best].voltage)) {
++			best = i;
++			found = true;
++		}
++	}
++	if (!found)
++		best = low;
++
++	*lowest_key = best == low;
++	return best;
++}
++
++/*
++ * Takes one sample of a press that is not judged yet. The volume up button on
++ * the SGIN T10S, pressed lightly, may slide down through the volume down
++ * voltage and stay near it for a sample or two; a real volume down press stays
++ * there. So, besides the lowest voltage, count how many samples in a row stay
++ * at the key it points to.
++ */
++static void sun4i_lradc_take_sample(struct sun4i_lradc_data *lradc, u32 voltage)
++{
++	u32 margin = lradc->vref * 2 / 63;
++	bool lowest_key;
++	u32 key;
++
++	lradc->chan0_lowest = min(lradc->chan0_lowest, voltage);
++	key = sun4i_lradc_key_for_lowest(lradc, lradc->chan0_lowest,
++					 &lowest_key);
++	if (abs((int)voltage - (int)lradc->chan0_map[key].voltage) <= margin) {
++		lradc->chan0_run++;
++		lradc->chan0_best_run = max(lradc->chan0_best_run,
++					    lradc->chan0_run);
++	} else {
++		lradc->chan0_run = 0;
++	}
++}
++
++/* Returns the keycode to report for the press so far, or 0 if none yet. */
++static u32 sun4i_lradc_judge(struct sun4i_lradc_data *lradc)
++{
++	bool lowest_key;
++	u32 key = sun4i_lradc_key_for_lowest(lradc, lradc->chan0_lowest,
++					     &lowest_key);
++
++	if (lowest_key || lradc->chan0_best_run >= LRADC_SETTLE_SAMPLES)
++		return lradc->chan0_map[key].keycode;
++	return 0;
++}
++
++static void sun4i_lradc_end_pending(struct sun4i_lradc_data *lradc)
++{
++	lradc->chan0_pending = false;
++	writel(CHAN0_KEYUP_IRQ | CHAN0_KEYDOWN_IRQ, lradc->base + LRADC_INTC);
++}
++
++static void sun4i_lradc_press(struct sun4i_lradc_data *lradc, u32 keycode)
++{
++	lradc->chan0_keycode = keycode;
++	input_report_key(lradc->input, keycode, 1);
++}
++
++static void sun4i_lradc_release_timer(struct timer_list *t)
++{
++	struct sun4i_lradc_data *lradc = timer_container_of(lradc, t,
++							     release_timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&lradc->lock, flags);
++	if (lradc->chan0_releasing) {
++		lradc->chan0_releasing = false;
++		input_report_key(lradc->input, lradc->chan0_keycode, 0);
++		input_sync(lradc->input);
++		lradc->chan0_keycode = 0;
++	}
++	spin_unlock_irqrestore(&lradc->lock, flags);
++}
++
++static void sun4i_lradc_lowest_irq(struct sun4i_lradc_data *lradc, u32 ints)
++{
++	u32 keycode;
++
++	spin_lock(&lradc->lock);
++
++	if (lradc->chan0_pending && (ints & CHAN0_DATA_IRQ)) {
++		sun4i_lradc_take_sample(lradc, sun4i_lradc_read_voltage(lradc));
++		lradc->chan0_samples++;
++	}
++
++	if (ints & CHAN0_KEYUP_IRQ) {
++		if (lradc->chan0_pending) {
++			sun4i_lradc_end_pending(lradc);
++			keycode = sun4i_lradc_judge(lradc);
++			if (keycode)
++				sun4i_lradc_press(lradc, keycode);
++		}
++		if (lradc->chan0_keycode && !lradc->chan0_releasing) {
++			lradc->chan0_releasing = true;
++			mod_timer(&lradc->release_timer, jiffies +
++				  msecs_to_jiffies(LRADC_RELEASE_MS));
++		}
++	}
++
++	if (ints & CHAN0_KEYDOWN_IRQ) {
++		if (lradc->chan0_releasing) {
++			/* The contact bounced: the key is still held. */
++			lradc->chan0_releasing = false;
++			timer_delete(&lradc->release_timer);
++		} else if (!lradc->chan0_keycode && !lradc->chan0_pending) {
++			lradc->chan0_pending = true;
++			lradc->chan0_lowest = U32_MAX;
++			lradc->chan0_samples = 0;
++			lradc->chan0_run = 0;
++			lradc->chan0_best_run = 0;
++			sun4i_lradc_take_sample(lradc,
++						sun4i_lradc_read_voltage(lradc));
++			writel(CHAN0_KEYUP_IRQ | CHAN0_KEYDOWN_IRQ |
++			       CHAN0_DATA_IRQ, lradc->base + LRADC_INTC);
++		}
++	}
++
++	if (lradc->chan0_pending) {
++		keycode = sun4i_lradc_judge(lradc);
++		if (keycode) {
++			bool lowest_key;
++
++			sun4i_lradc_key_for_lowest(lradc, lradc->chan0_lowest,
++						   &lowest_key);
++			if (lowest_key ||
++			    lradc->chan0_samples >= LRADC_DECIDE_SAMPLES) {
++				sun4i_lradc_end_pending(lradc);
++				sun4i_lradc_press(lradc, keycode);
++			}
++		}
++	}
+ 
++	input_sync(lradc->input);
++	spin_unlock(&lradc->lock);
++}
++
+ static irqreturn_t sun4i_lradc_irq(int irq, void *dev_id)
+ {
+ 	struct sun4i_lradc_data *lradc = dev_id;
+ 	u32 i, ints, val, voltage, diff, keycode = 0, closest = 0xffffffff;
+ 
+ 	ints  = readl(lradc->base + LRADC_INTS);
++
++	if (lradc->lowest_while_held) {
++		sun4i_lradc_lowest_irq(lradc, ints);
++		writel(ints, lradc->base + LRADC_INTS);
++		return IRQ_HANDLED;
++	}
+ 
+ 	/*
+ 	 * lradc supports only one keypress at a time, release does not give
+@@ -172,6 +369,9 @@
+ 	writel(FIRST_CONVERT_DLY(2) | LEVELA_B_CNT(1) | HOLD_EN(1) |
+ 		SAMPLE_RATE(0) | ENABLE(1), lradc->base + LRADC_CTRL);
+ 
++	lradc->chan0_keycode = 0;
++	lradc->chan0_pending = false;
++	lradc->chan0_releasing = false;
+ 	writel(CHAN0_KEYUP_IRQ | CHAN0_KEYDOWN_IRQ, lradc->base + LRADC_INTC);
+ 
+ 	return 0;
+@@ -192,6 +392,7 @@
+ 	writel(FIRST_CONVERT_DLY(2) | LEVELA_B_CNT(1) | HOLD_EN(1) |
+ 		SAMPLE_RATE(2), lradc->base + LRADC_CTRL);
+ 	writel(0, lradc->base + LRADC_INTC);
++	timer_delete_sync(&lradc->release_timer);
+ 
+ 	clk_disable_unprepare(lradc->clk);
+ 	reset_control_assert(lradc->reset);
+@@ -284,6 +485,11 @@
+ 	if (IS_ERR(lradc->vref_supply))
+ 		return PTR_ERR(lradc->vref_supply);
+ 
++	lradc->lowest_while_held = device_property_read_bool(dev,
++				"allwinner,lowest-voltage-while-held");
++	spin_lock_init(&lradc->lock);
++	timer_setup(&lradc->release_timer, sun4i_lradc_release_timer, 0);
++
+ 	lradc->dev = dev;
+ 	lradc->input = devm_input_allocate_device(dev);
+ 	if (!lradc->input)

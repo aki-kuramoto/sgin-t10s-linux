@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Bluetooth of the AIC8800D80 is on UART1 (/dev/ttyS1), H4. The Wi-Fi driver (aic8800_bsp, loaded by
+# t10s-hw-init) loads the Bluetooth patch over SDIO and sets the controller's UART to 115200 bit/s
+# (see kernel/build.sh for why not faster). This attaches the controller to the kernel as hci0.
+[Unit]
+Description=Attach the SGIN T10S Bluetooth controller (UART1)
+After=t10s-hw-init.service
+Requires=t10s-hw-init.service
+Before=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/btattach -B /dev/ttyS1 -P h4 -S 115200
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

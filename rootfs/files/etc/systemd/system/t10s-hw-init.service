@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Load SGIN T10S display, touch and Wi-Fi drivers
+DefaultDependencies=no
+After=systemd-udevd.service systemd-modules-load.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/t10s-hw-init
+
+[Install]
+WantedBy=sysinit.target

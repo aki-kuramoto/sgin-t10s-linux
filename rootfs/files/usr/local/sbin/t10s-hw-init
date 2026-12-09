@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Load the drivers of the SGIN T10S that udev may not pick up on its own, in a known order.
+# Display: D-PHY, panel, then the sun4i-drm pipeline. Touch: chipone_tcs. Wi-Fi: aic8800 (out of tree).
+for m in phy-sun6i-mipi-dphy panel-chipone-icnl9951r sun8i-mixer sun4i-tcon sun6i_mipi_dsi sun4i-drm chipone_tcs; do
+	modprobe "$m" || echo "t10s-hw-init: could not load $m" >&2
+done
+modprobe aic8800_bsp || echo "t10s-hw-init: could not load aic8800_bsp" >&2
+sleep 2
+modprobe aic8800_fdrv || echo "t10s-hw-init: could not load aic8800_fdrv" >&2
+exit 0

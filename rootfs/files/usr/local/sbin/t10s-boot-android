@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Make the next boot start Android from the internal eMMC instead of Linux from this microSD card.
+#
+# The boot ROM starts from the microSD card only when it finds a valid boot0 header ("TOC0.GLH") on it.
+# This script changes the first byte of both boot0 copies on the card (byte 8192 and byte 131072) from
+# "T" to "X", so the boot ROM skips the card. Nothing on the eMMC is written.
+# To boot Linux again, change them back to "T" (from Android as root: see tools/android/t10s-boot-linux.sh in the
+# repository), or write the card again.
+#
+# usage: t10s-boot-android [--no-reboot]
+set -e
+DEV=/dev/mmcblk0
+if [ "$(cat /sys/block/mmcblk0/device/type 2>/dev/null)" != SD ]; then
+	echo "$DEV is not the microSD card, nothing written" >&2
+	exit 1
+fi
+for off in 8192 131072; do
+	head=$(dd if=$DEV bs=1 skip=$off count=8 2>/dev/null)
+	case "$head" in
+	TOC0.GLH|XOC0.GLH) ;;
+	*) echo "unexpected data at byte $off of $DEV: not a boot0 header, nothing written" >&2; exit 1 ;;
+	esac
+done
+for off in 8192 131072; do
+	printf X | dd of=$DEV bs=1 seek=$off conv=notrunc 2>/dev/null
+done
+sync
+echo 3 > /proc/sys/vm/drop_caches
+for off in 8192 131072; do
+	echo "byte $off: $(dd if=$DEV bs=1 skip=$off count=8 2>/dev/null)"
+done
+[ "$1" = --no-reboot ] && exit 0
+echo "rebooting into Android"
+systemctl reboot

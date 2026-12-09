@@ -1,0 +1,45 @@
+Subject: [PATCH] mmc: sunxi-mmc: optional 180 degree sample phase in the new timing mode
+
+The AIC8800 Wi-Fi chip on the SGIN T10S's SDIO bus (mmc1, 4021000.mmc) only
+works above 25 MHz when the new timing mode's sample phase in NTSR (bits
+0x330) is 0x100 (180 degrees); the driver leaves those bits as they are.
+
+With the new device tree property "allwinner,new-timing-sample-phase-180",
+the driver sets that phase each time it sets the clock. Without the property
+it works as before.
+
+Base: Linux v7.3.8
+---
+--- a/drivers/mmc/host/sunxi-mmc.c
++++ b/drivers/mmc/host/sunxi-mmc.c
+@@ -300,6 +300,7 @@
+ 
+ 	/* timings */
+ 	bool		use_new_timings;
++	bool		sample_phase_180;
+ };
+ 
+ static int sunxi_mmc_reset_host(struct sunxi_mmc_host *host)
+@@ -835,6 +836,12 @@
+ 		/* Don't touch the delay bits */
+ 		rval = mmc_readl(host, REG_SD_NTSR);
+ 		rval |= SDXC_2X_TIMING_MODE;
++		/*
++		 * The sample phase of the new timing mode (bits 4-5 and 8-9):
++		 * 0x100 is 180 degrees.
++		 */
++		if (host->sample_phase_180)
++			rval = (rval & ~0x330) | 0x100;
+ 		mmc_writel(host, REG_SD_NTSR, rval);
+ 	}
+ 
+@@ -1419,6 +1426,9 @@
+ 		/* Supports new timing mode only */
+ 		host->use_new_timings = true;
+ 	}
++
++	host->sample_phase_180 = device_property_read_bool(&pdev->dev,
++					"allwinner,new-timing-sample-phase-180");
+ 
+ 	mmc->ops		= &sunxi_mmc_ops;
+ 	mmc->max_blk_count	= 8192;

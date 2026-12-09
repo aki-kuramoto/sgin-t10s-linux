@@ -1,0 +1,147 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Install a new boot image (kernel + device tree) on the microSD card, from Linux on the tablet.
+
+  t10s-install-boot [--dry-run] [--trial] boot.img
+
+Writes boot.img to the boot_b partition of the card. The U-Boot environment (env_a) points at the
+device tree inside the boot image ("fdt move <address> ..." in t10s_try). When the kernel changes
+size, that address moves: this script then rewrites t10s_try in env_a with the new address, so the
+two always match. A mismatch would make U-Boot fall into FEL mode (a black screen) at the next boot.
+
+Both partitions are read back and compared after writing. Install the matching kernel modules
+(lib/modules/<release>) before you reboot.
+
+--trial starts the new kernel for one boot only. The current boot image and env_a are first saved in
+/var/lib/t10s/trial. Early in the next boot, before any kernel module is loaded, the initramfs of the
+new kernel writes them back. If the new kernel hangs, the watchdog resets the tablet and the previous
+kernel starts. If it works, run this again without --trial to keep it. The new kernel must be built
+from this repository (the trial support is in kernel/initramfs/init).
+"""
+import argparse, os, re, struct, sys, zlib
+
+LOAD_ADDR = 0x50000000
+ENV_SIZE = 0x20000
+PAGE = 2048
+TRIAL = '/var/lib/t10s/trial'
+
+
+def part(name):
+    path = os.path.realpath('/dev/disk/by-partlabel/' + name)
+    m = re.fullmatch(r'/dev/(mmcblk\d+)p\d+', path)
+    if not m:
+        sys.exit('%s: not found (got %s)' % (name, path))
+    with open('/sys/block/%s/device/type' % m.group(1)) as f:
+        if f.read().strip() != 'SD':
+            sys.exit('%s is on %s, which is not the microSD card' % (name, m.group(1)))
+    return path
+
+
+def layout(img, what='the boot image'):
+    """Return (offset of the device tree, total size) of a version 2 Android boot image."""
+    if img[:8] != b'ANDROID!':
+        sys.exit('%s is not an Android boot image' % what)
+    ks, _, rs, _, ss, _, _, ps = struct.unpack_from('<8I', img, 8)
+    ver = struct.unpack_from('<I', img, 40)[0]
+    if ver != 2 or ps != PAGE:
+        sys.exit('%s: only header version 2 with 2048-byte pages is handled' % what)
+    ros = struct.unpack_from('<I', img, 1632)[0]
+    ds = struct.unpack_from('<I', img, 1648)[0]
+    n = lambda size: (size + PAGE - 1) // PAGE
+    off = PAGE * (1 + n(ks) + n(rs) + n(ss) + n(ros))
+    if ds == 0 or img[off:off + 4] != b'\xd0\x0d\xfe\xed':
+        sys.exit('%s has no device tree' % what)
+    return off, off + PAGE * n(ds)
+
+
+def dtb_addr(img):
+    return LOAD_ADDR + layout(img)[0]
+
+
+def save(path, data):
+    with open(path, 'wb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def write(path, data):
+    with open(path, 'r+b') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    with open('/proc/sys/vm/drop_caches', 'w') as f:
+        f.write('1')
+    with open(path, 'rb') as f:
+        if f.read(len(data)) != data:
+            sys.exit('read-back of %s does not match' % path)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--dry-run', action='store_true', help='check and show, write nothing')
+    p.add_argument('--trial', action='store_true', help='start the new kernel for one boot only')
+    p.add_argument('image')
+    a = p.parse_args()
+
+    img = open(a.image, 'rb').read()
+    addr = dtb_addr(img)
+    boot_b, env_a = part('boot_b'), part('env_a')
+    with open(boot_b, 'rb') as f:
+        f.seek(0, 2)
+        if len(img) > f.tell():
+            sys.exit('the image (%d bytes) is larger than boot_b (%d bytes)' % (len(img), f.tell()))
+
+    with open(env_a, 'rb') as f:
+        env = f.read(ENV_SIZE)
+    if zlib.crc32(env[4:]) != int.from_bytes(env[:4], 'little'):
+        sys.exit('the CRC of env_a does not match')
+    body = env[4:]
+    m = re.search(rb'(\x00t10s_try=[^\x00]*fdt move )([0-9a-f]+)( )', body)
+    if not m:
+        sys.exit('t10s_try with "fdt move" not found in env_a: was it made with mkenv.py?')
+    old = int(m.group(2), 16)
+    print('boot image: %d bytes, device tree at 0x%x after loading' % (len(img), addr))
+    print('env_a: t10s_try moves the device tree from 0x%x' % old)
+
+    new_env = None
+    if old != addr:
+        new = b'%x' % addr
+        if len(new) != len(m.group(2)):
+            sys.exit('the new address has a different length; make env_a with mkenv.py instead')
+        body = body[:m.start(2)] + new + body[m.end(2):]
+        new_env = zlib.crc32(body).to_bytes(4, 'little') + body
+        print('env_a: will change the address to 0x%x' % addr)
+    if a.trial:
+        if os.path.exists(TRIAL + '/armed'):
+            sys.exit('%s/armed exists: a trial is pending and its saved image is the one to go back to.\n'
+                     'Reboot first, or remove that file if you know the current boot_b is good.' % TRIAL)
+        with open(boot_b, 'rb') as f:
+            cur = f.read(64 << 20)
+        cur = cur[:layout(cur, 'the current boot_b')[1]]
+        print('trial: will save the current boot_b (%d bytes) and env_a in %s' % (len(cur), TRIAL))
+    if a.dry_run:
+        print('dry run: nothing written')
+        return
+
+    if a.trial:
+        os.makedirs(TRIAL, exist_ok=True)
+        save(TRIAL + '/boot.img', cur)
+        save(TRIAL + '/env_a.bin', env)
+    write(boot_b, img)
+    print('wrote %s' % boot_b)
+    if new_env:
+        write(env_a, new_env)
+        print('wrote %s' % env_a)
+    if a.trial:
+        save(TRIAL + '/armed', b'')
+        fd = os.open(TRIAL, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+        print('done; the new kernel starts at the next reboot, once. After that the previous one is back.')
+        return
+    print('done; the new kernel starts at the next reboot')
+
+
+if __name__ == '__main__':
+    main()

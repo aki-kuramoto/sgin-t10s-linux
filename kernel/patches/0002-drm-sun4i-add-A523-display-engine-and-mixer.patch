@@ -1,0 +1,59 @@
+Subject: [PATCH] drm/sun4i: add the A523 display engine and DE33 mixer 0
+
+- sun4i_drv: compatible "allwinner,sun55i-a523-display-engine".
+- sun8i_mixer: compatible "allwinner,sun55i-a523-de33-mixer-0". Same as the
+  H616 mixer 0, but the DE clock rate is left as the boot loader set it
+  (300 MHz on this tablet).
+
+MidG971's mainline work for the TrimUI Smart Pro S (also A523;
+https://github.com/MidG971/trimui_smart_pro_s, its patch 0008) adds the same
+compatible; it was read while this was written.
+
+Base: Linux v7.3.8
+---
+diff --git a/drivers/gpu/drm/sun4i/sun4i_drv.c b/drivers/gpu/drm/sun4i/sun4i_drv.c
+index e9baca360..48379b9f7 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.c
+@@ -440,6 +440,7 @@ static const struct of_device_id sun4i_drv_of_table[] = {
+ 	{ .compatible = "allwinner,sun20i-d1-display-engine" },
+ 	{ .compatible = "allwinner,sun50i-a64-display-engine" },
+ 	{ .compatible = "allwinner,sun50i-h6-display-engine" },
++	{ .compatible = "allwinner,sun55i-a523-display-engine" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sun4i_drv_of_table);
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index b6cd7352e..8957f0053 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -879,6 +879,18 @@ static const struct sun8i_mixer_cfg sun50i_h616_mixer0_cfg = {
+ 	.map		= {0, 6, 7, 8},
+ };
+ 
++static const struct sun8i_mixer_cfg sun55i_a523_mixer0_cfg = {
++	.lay_cfg = {
++		.de_type	= SUN8I_MIXER_DE33,
++		.scaler_mask	= 0xf,
++		.scanline_yuv	= 4096,
++	},
++	.de_type	= SUN8I_MIXER_DE33,
++	.ui_num		= 3,
++	.vi_num		= 1,
++	.map		= {0, 6, 7, 8},
++};
++
+ static const struct of_device_id sun8i_mixer_of_table[] = {
+ 	{
+ 		.compatible = "allwinner,sun8i-a83t-de2-mixer-0",
+@@ -928,6 +940,10 @@ static const struct of_device_id sun8i_mixer_of_table[] = {
+ 		.compatible = "allwinner,sun50i-h616-de33-mixer-0",
+ 		.data = &sun50i_h616_mixer0_cfg,
+ 	},
++	{
++		.compatible = "allwinner,sun55i-a523-de33-mixer-0",
++		.data = &sun55i_a523_mixer0_cfg,
++	},
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sun8i_mixer_of_table);

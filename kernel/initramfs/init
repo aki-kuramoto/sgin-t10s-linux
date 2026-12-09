@@ -1,0 +1,89 @@
+#!/t10s/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# Built-in initramfs init (the kernel command line has rdinit=/t10s/init).
+# Mounts the GPT partition named "rootfs" on the microSD card as / and starts its /sbin/init (systemd).
+# If no rootfs partition shows up within 60 seconds, or switching fails, it starts a shell on the screen
+# and on the USB serial console (ttyGS0) and stays there. It never exits: if PID 1 exits, the kernel
+# panics and the tablet reboots in a loop.
+B=/t10s/bin/busybox
+$B mkdir -p /proc /sys /dev /tmp /newroot
+$B mount -t devtmpfs none /dev 2>/dev/null
+$B mount -t proc none /proc
+$B mount -t sysfs none /sys
+$B --install -s /t10s/bin
+export PATH=/t10s/bin
+
+msg() { echo "t10s-init: $*" > /dev/kmsg; echo "t10s-init: $*" > /dev/tty0 2>/dev/null; }
+
+# find_part NAME [DISK]: the block device of the GPT partition named NAME (on DISK, such as mmcblk0, if given).
+find_part() {
+  for u in /sys/class/block/${2:-*}/uevent /sys/class/block/${2:-mmcblk*}p*/uevent; do
+    [ -f "$u" ] || continue
+    if grep -qx "PARTNAME=$1" "$u"; then
+      d=$(sed -n 's/^DEVNAME=//p' "$u")
+      [ -b "/dev/$d" ] && { echo "/dev/$d"; return 0; }
+    fi
+  done
+  return 1
+}
+find_root() { find_part rootfs; }
+
+# Trial boot (see t10s-install-boot --trial). The previous boot image and U-Boot environment were saved
+# in TRIAL on the rootfs, and "armed" marks this boot as the one trial boot. Put them back on boot_b and
+# env_a of the same card now, before any kernel module is loaded: if this kernel then hangs, the watchdog
+# resets the tablet and the previous kernel starts again.
+undo_trial() {
+  T=/newroot/var/lib/t10s/trial
+  [ -f "$T/armed" ] || return 0
+  disk=${ROOT#/dev/}; disk=${disk%p*}
+  bb=$(find_part boot_b "$disk") && ea=$(find_part env_a "$disk") || { msg "trial: boot_b or env_a not found on $disk"; return 1; }
+  msg "trial boot: putting the previous kernel back on $bb and $ea for the next boot"
+  for pair in "$T/boot.img:$bb" "$T/env_a.bin:$ea"; do
+    f=${pair%%:*}; dev=${pair#*:}
+    dd if="$f" of="$dev" bs=65536 2>/dev/null && sync
+    echo 1 > /proc/sys/vm/drop_caches
+    if ! head -c "$(stat -c %s "$f")" "$dev" | cmp -s - "$f"; then
+      msg "trial: read-back of $dev does not match $f; the next boot may fail"
+      return 1
+    fi
+  done
+  rm -f "$T/armed"; sync
+  msg "trial: done; the previous kernel starts at the next reboot"
+}
+
+msg "looking for the rootfs partition"
+n=0
+while ! ROOT=$(find_root); do
+  n=$((n + 1))
+  [ $n -ge 60 ] && break
+  sleep 1
+done
+
+if [ -n "$ROOT" ]; then
+  msg "rootfs is $ROOT"
+  # Debian's /sbin/init is an absolute symlink (/lib/systemd/systemd), which does not resolve from
+  # here, so accept a symlink as well as an executable.
+  if mount -t ext4 -o rw "$ROOT" /newroot && { [ -L /newroot/sbin/init ] || [ -x /newroot/sbin/init ]; }; then
+    undo_trial
+    # busybox switch_root refuses to run unless /init is a regular file (its check that it runs from an
+    # initramfs). This init lives at /t10s/init, so create an empty /init.
+    [ -f /init ] || : > /init
+    umount /sys /proc 2>/dev/null
+    exec switch_root /newroot /sbin/init
+  fi
+  msg "could not mount $ROOT or /sbin/init is missing"
+else
+  msg "no partition named rootfs was found"
+fi
+
+msg "emergency shell on tty0 and ttyGS0"
+(
+  while true; do
+    [ -c /dev/ttyGS0 ] && setsid sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+    sleep 2
+  done
+) &
+while true; do
+  setsid sh -c 'exec sh </dev/tty0 >/dev/tty0 2>&1'
+  sleep 2
+done

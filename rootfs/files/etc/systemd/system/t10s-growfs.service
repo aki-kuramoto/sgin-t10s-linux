@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Grow the root file system to fill the rootfs partition
+ConditionPathExists=!/var/lib/t10s/growfs-done
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/t10s-growfs
+ExecStartPost=/bin/sh -c 'mkdir -p /var/lib/t10s && touch /var/lib/t10s/growfs-done'
+
+[Install]
+WantedBy=multi-user.target

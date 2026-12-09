@@ -1,0 +1,155 @@
+Subject: [PATCH] drm/sun4i: dsi: add the A523 DSI controller, and pass the panel orientation
+
+Compatible "allwinner,sun55i-a523-mipi-dsi" (has a mod clock, like the A100).
+Variant flags:
+
+- hsc_before_panel: start the HS clock before the panel's prepare(). The
+  ICNL9951R panel only accepts commands while the clock lane is in HS mode.
+- reset_on_enable: reset the controller before enabling it. The boot loader
+  leaves it running, and the first DCS write then fails with -ETIMEDOUT.
+- video_start_delay_1: the video start delay (BASIC_CTL1) must be 1, as the
+  vendor driver does. The mainline value (about vtotal) does not work.
+
+Also, for all variants: read the "rotation" of the panel node (the DSI node's
+child) at bind time and set the connector's panel orientation. The panel
+attaches after the DRM device is registered, so dsi->panel is not set yet at
+bind time, and the property must be added before registration. Without this,
+fbcon and user space draw the portrait 800x1280 panel unrotated.
+
+The A100-like mod clock and the video start delay of the vendor driver are as
+in MidG971's notes for the TrimUI Smart Pro S
+(https://github.com/MidG971/trimui_smart_pro_s); the delay value was checked
+against the registers the stock U-Boot leaves.
+
+Base: Linux v7.3.8
+---
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+index d504ae583..cfca8b7f9 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+@@ -22,6 +22,7 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_encoder.h>
+ #include <drm/drm_mipi_dsi.h>
++#include <drm/drm_of.h>
+ #include <drm/drm_panel.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+@@ -367,6 +368,9 @@ static u16 sun6i_dsi_get_video_start_delay(struct sun6i_dsi *dsi,
+ {
+ 	u16 delay = mode->vtotal - (mode->vsync_start - mode->vdisplay) + 1;
+ 
++	if (dsi->variant->video_start_delay_1)
++		return 1;
++
+ 	if (delay > mode->vtotal)
+ 		delay = delay % mode->vtotal;
+ 
+@@ -729,6 +733,14 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
+ 	if (err)
+ 		dev_warn(dsi->dev, "failed to enable VCC-DSI supply: %d\n", err);
+ 
++	/*
++	 * The boot loader may have left the controller running. Start from
++	 * reset; the D-PHY shares this line but is powered off here.
++	 */
++	if (dsi->variant->reset_on_enable &&
++	    !reset_control_reset(dsi->reset))
++		reset_control_rearm(dsi->reset);
++
+ 	reset_control_deassert(dsi->reset);
+ 	clk_prepare_enable(dsi->mod_clk);
+ 
+@@ -769,6 +781,13 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
+ 	phy_configure(dsi->dphy, &opts);
+ 	phy_power_on(dsi->dphy);
+ 
++	/*
++	 * Some panels only accept their init sequence once the clock lane
++	 * runs in HS mode. LP commands still go out on the data lanes.
++	 */
++	if (dsi->variant->hsc_before_panel)
++		sun6i_dsi_start(dsi, DSI_START_HSC);
++
+ 	if (dsi->panel)
+ 		drm_panel_prepare(dsi->panel);
+ 
+@@ -787,7 +806,8 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
+ 	if (dsi->panel)
+ 		drm_panel_enable(dsi->panel);
+ 
+-	sun6i_dsi_start(dsi, DSI_START_HSC);
++	if (!dsi->variant->hsc_before_panel)
++		sun6i_dsi_start(dsi, DSI_START_HSC);
+ 
+ 	udelay(1000);
+ 
+@@ -1060,6 +1080,7 @@ static int sun6i_dsi_bind(struct device *dev, struct device *master,
+ {
+ 	struct drm_device *drm = data;
+ 	struct sun6i_dsi *dsi = dev_get_drvdata(dev);
++	struct device_node *panel_np;
+ 	int ret;
+ 
+ 	drm_encoder_helper_add(&dsi->encoder,
+@@ -1085,6 +1106,21 @@ static int sun6i_dsi_bind(struct device *dev, struct device *master,
+ 
+ 	drm_connector_attach_encoder(&dsi->connector, &dsi->encoder);
+ 
++	/*
++	 * The panel attaches after the DRM device is registered, so take its
++	 * orientation from the device tree here, while properties can still
++	 * be added to the connector.
++	 */
++	panel_np = of_get_child_by_name(dsi->dev->of_node, "panel");
++	if (panel_np) {
++		enum drm_panel_orientation orientation;
++
++		if (!drm_of_get_panel_orientation(panel_np, &orientation))
++			drm_connector_set_panel_orientation(&dsi->connector,
++							    orientation);
++		of_node_put(panel_np);
++	}
++
+ 	dsi->drm = drm;
+ 
+ 	return 0;
+@@ -1233,6 +1269,13 @@ static const struct sun6i_dsi_variant sun50i_a100_mipi_dsi_variant = {
+ 	.has_mod_clk	= true,
+ };
+ 
++static const struct sun6i_dsi_variant sun55i_a523_mipi_dsi_variant = {
++	.has_mod_clk		= true,
++	.hsc_before_panel	= true,
++	.reset_on_enable	= true,
++	.video_start_delay_1	= true,
++};
++
+ static const struct of_device_id sun6i_dsi_of_table[] = {
+ 	{
+ 		.compatible	= "allwinner,sun6i-a31-mipi-dsi",
+@@ -1246,6 +1289,10 @@ static const struct of_device_id sun6i_dsi_of_table[] = {
+ 		.compatible	= "allwinner,sun50i-a100-mipi-dsi",
+ 		.data		= &sun50i_a100_mipi_dsi_variant,
+ 	},
++	{
++		.compatible	= "allwinner,sun55i-a523-mipi-dsi",
++		.data		= &sun55i_a523_mipi_dsi_variant,
++	},
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sun6i_dsi_of_table);
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
+index f1ddefe0f..c5b31ce15 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
+@@ -18,6 +18,9 @@
+ struct sun6i_dsi_variant {
+ 	bool			has_mod_clk;
+ 	bool			set_mod_clk;
++	bool			hsc_before_panel;
++	bool			reset_on_enable;
++	bool			video_start_delay_1;
+ };
+ 
+ struct sun6i_dsi {

@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Grow the root ext4 file system to the size of its partition (online). Does nothing when it already fills it.
+set -e
+dev=$(findmnt -n -o SOURCE /)
+resize2fs "$dev"

@@ -1,0 +1,151 @@
+Subject: [PATCH] drm/sun4i: tcon: add the A523 TCON-LCD
+
+Compatible "allwinner,sun55i-a523-tcon-lcd". Like the D1 TCON-LCD, with these
+differences found on the SGIN T10S (MIPI DSI panel, CPU/trigger mode):
+
+- The DE output is routed to a TCON by DE2TCON_MUX (offset 0x010 of the DE top
+  block, 4 bits per DE output). The TCON writes its own number there at mode
+  set. The DE top block is given by "allwinner,de-tcon-mux = <&de33_clk N>".
+  Without this write nothing is shown.
+- With DSI, the TCON dclk divider must be 1 (mainline uses 4, and then the TCON
+  never finishes a frame, so no TRI_FINISH interrupt arrives).
+- The CPU trigger start delay must be about 2 lines (mainline uses the whole
+  vertical blanking, which does not work). block_space is still computed with
+  the divider 4.
+
+DE2TCON_MUX was found by trying, then named and confirmed from MidG971's
+notes and code for the TrimUI Smart Pro S
+(https://github.com/MidG971/trimui_smart_pro_s, kernel/harvest-sun55i-de),
+which take it from the Allwinner BSP as published by ut-slayer
+(https://github.com/ut-slayer/orangepi-4a-mainline). The start delay and the
+divider follow the register values the stock U-Boot leaves.
+
+Base: Linux v7.3.8
+---
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index bf405a2aa..e1f0e7bb7 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -11,6 +11,7 @@
+ #include <linux/media-bus-format.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+@@ -354,14 +355,16 @@ static void sun4i_tcon0_mode_set_cpu(struct sun4i_tcon *tcon,
+ 	u8 lanes = device->lanes;
+ 	u32 block_space, start_delay;
+ 	u32 tcon_div;
++	u8 div = tcon->quirks->dsi_dclk_div1 ? 1 : SUN6I_DSI_TCON_DIV;
+ 
+ 	/*
+ 	 * dclk is required to run at 1/4 the DSI per-lane bit rate.
++	 * The A523 instead runs it at the full per-lane bit rate.
+ 	 */
+-	tcon->dclk_min_div = SUN6I_DSI_TCON_DIV;
+-	tcon->dclk_max_div = SUN6I_DSI_TCON_DIV;
++	tcon->dclk_min_div = div;
++	tcon->dclk_max_div = div;
+ 	clk_set_rate(tcon->dclk, mode->crtc_clock * 1000 * (bpp / lanes)
+-						  / SUN6I_DSI_TCON_DIV);
++						  / div);
+ 
+ 	/* Set the resolution */
+ 	regmap_write(tcon->regs, SUN4I_TCON0_BASIC0_REG,
+@@ -392,6 +395,8 @@ static void sun4i_tcon0_mode_set_cpu(struct sun4i_tcon *tcon,
+ 	 */
+ 	regmap_read(tcon->regs, SUN4I_TCON0_DCLK_REG, &tcon_div);
+ 	tcon_div &= GENMASK(6, 0);
++	if (tcon->quirks->dsi_dclk_div1)
++		tcon_div = SUN6I_DSI_TCON_DIV;
+ 	block_space = mode->htotal * bpp / (tcon_div * lanes);
+ 	block_space -= mode->hdisplay + 40;
+ 
+@@ -402,7 +407,15 @@ static void sun4i_tcon0_mode_set_cpu(struct sun4i_tcon *tcon,
+ 	regmap_write(tcon->regs, SUN4I_TCON0_CPU_TRI1_REG,
+ 		     SUN4I_TCON0_CPU_TRI1_BLOCK_NUM(mode->vdisplay));
+ 
+-	start_delay = (mode->crtc_vtotal - mode->crtc_vdisplay - 10 - 1);
++	/*
++	 * The A523 DSI starts each frame right away (video start delay 1),
++	 * so the TCON has to start feeding it within the sync and back porch
++	 * lines. Its BSP uses about two lines.
++	 */
++	if (tcon->quirks->dsi_dclk_div1)
++		start_delay = 2;
++	else
++		start_delay = (mode->crtc_vtotal - mode->crtc_vdisplay - 10 - 1);
+ 	start_delay = start_delay * mode->crtc_htotal * 149;
+ 	start_delay = start_delay / (mode->crtc_clock / 1000) / 8;
+ 	regmap_write(tcon->regs, SUN4I_TCON0_CPU_TRI2_REG,
+@@ -1540,6 +1553,48 @@ static const struct sun4i_tcon_quirks sun9i_a80_tcon_tv_quirks = {
+ 	.needs_edp_reset = true,
+ };
+ 
++/*
++ * On the A523 the display engine, not a TCON-TOP, selects which TCON each
++ * mixer output (disp N) feeds: DE2TCON_MUX at offset 0x010 of the DE33 top
++ * block (the region of the DE33 clock controller) holds the TCON index of
++ * disp N in bits [N*4+3:N*4]. The TCON node names that block and its own
++ * index with "allwinner,de-tcon-mux".
++ */
++static int sun55i_a523_tcon_set_mux(struct sun4i_tcon *tcon,
++				    const struct drm_encoder *encoder)
++{
++	struct of_phandle_args args;
++	void __iomem *top;
++	u32 val;
++	int ret;
++
++	ret = of_parse_phandle_with_fixed_args(tcon->dev->of_node,
++					       "allwinner,de-tcon-mux", 1, 0,
++					       &args);
++	if (ret)
++		return ret;
++
++	top = of_iomap(args.np, 0);
++	of_node_put(args.np);
++	if (!top)
++		return -ENOMEM;
++
++	val = readl(top + 0x010);
++	val &= ~(0xf << (tcon->id * 4));
++	val |= (args.args[0] & 0xf) << (tcon->id * 4);
++	writel(val, top + 0x010);
++	iounmap(top);
++
++	return 0;
++}
++
++static const struct sun4i_tcon_quirks sun55i_a523_lcd_quirks = {
++	.has_channel_0		= true,
++	.dclk_min_div		= 1,
++	.dsi_dclk_div1		= true,
++	.set_mux		= sun55i_a523_tcon_set_mux,
++};
++
+ static const struct sun4i_tcon_quirks sun20i_d1_lcd_quirks = {
+ 	.has_channel_0		= true,
+ 	.dclk_min_div		= 1,
+@@ -1565,6 +1620,7 @@ const struct of_device_id sun4i_tcon_of_table[] = {
+ 	{ .compatible = "allwinner,sun9i-a80-tcon-tv", .data = &sun9i_a80_tcon_tv_quirks },
+ 	{ .compatible = "allwinner,sun20i-d1-tcon-lcd", .data = &sun20i_d1_lcd_quirks },
+ 	{ .compatible = "allwinner,sun20i-d1-tcon-tv", .data = &sun8i_r40_tv_quirks },
++	{ .compatible = "allwinner,sun55i-a523-tcon-lcd", .data = &sun55i_a523_lcd_quirks },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, sun4i_tcon_of_table);
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.h b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+index fa23aa23f..51c715bf3 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -244,6 +244,7 @@ struct sun4i_tcon_quirks {
+ 	bool	supports_lvds;   /* Does the TCON support an LVDS output? */
+ 	bool	polarity_in_ch0; /* some tcon1 channels have polarity bits in tcon0 pol register */
+ 	u8	dclk_min_div;	/* minimum divider for TCON0 DCLK */
++	bool	dsi_dclk_div1;	/* a523 feeds DSI with DCLK /1 and a short start delay */
+ 
+ 	/* callback to handle tcon muxing options */
+ 	int	(*set_mux)(struct sun4i_tcon *, const struct drm_encoder *);

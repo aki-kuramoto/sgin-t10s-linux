@@ -92,7 +92,8 @@ The approach, and where it came from:
   pitfalls. The DE-to-TCON mux register in kernel/patches 0003 was named and confirmed from it, and patches
   0002-0004 add the same mixer, TCON-LCD and DSI compatibles as its patches.
 - [ut-slayer/orangepi-4a-mainline](https://github.com/ut-slayer/orangepi-4a-mainline) (Juan Manuel López
-  Carrillo) published the Allwinner BSP-derived display code that the above draws on, and, in a
+  Carrillo) published the A523 display patches that the above draws on (based on the minimyth2 series by
+  Justin Suess and Jernej Škrabec, plus López Carrillo's own A523 fixes), and, in a
   [gist](https://gist.github.com/ut-slayer/046cf929891c61861a136d34935c6a9e) linked from its issue #11,
   register values of a working DSI setup on the TrimUI Smart Pro S.
 - The touch protocol was learned from Chipone's GPL touch driver (cts_tcs.c), as ported to mainline by Kevin

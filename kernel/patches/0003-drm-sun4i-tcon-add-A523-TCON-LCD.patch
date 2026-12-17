@@ -16,8 +16,9 @@ differences found on the SGIN T10S (MIPI DSI panel, CPU/trigger mode):
 DE2TCON_MUX was found by trying, then named and confirmed from MidG971's
 notes and code for the TrimUI Smart Pro S
 (https://github.com/MidG971/trimui_smart_pro_s, kernel/harvest-sun55i-de),
-which take it from the Allwinner BSP as published by ut-slayer
-(https://github.com/ut-slayer/orangepi-4a-mainline). The start delay and the
+which draw on the A523 display patches published by Juan Manuel López
+Carrillo (https://github.com/ut-slayer/orangepi-4a-mainline), based on the
+minimyth2 series by Justin Suess and Jernej Škrabec. The start delay and the
 divider follow the register values the stock U-Boot leaves.
 
 Base: Linux v7.3.8
